@@ -12,18 +12,28 @@ const laboratories = [
   ['compute', 35, 12, '计算实验室']
 ];
 
-export function capacityCalendar() {
+export function baseLabPools() {
+  return laboratories.map(([id, limit, protectedHours, title]) => ({ id, limit, protectedHours, title }));
+}
+
+// 演进生效后：已改组的原始实验池由现行物理资源池替代；未改组的实验池保持原口径
+export function capacityCalendar(evolution = null) {
+  const reorgFrom = evolution ? new Set(evolution.reorgs.keys()) : new Set();
+  const labRows = laboratories.filter(([id]) => !reorgFrom.has(id))
+    .map(([id, limit, protectedHours, title]) => ({ id, limit, protectedHours, title }));
+  if (evolution) labRows.push(...evolution.poolDefs.values());
   return terms.flatMap(term => [
     ...teachers.map(([id, limit, protectedHours]) => ({
       type: 'teacher', id, title: departmentNames[id], limit, protectedHours, term
     })),
-    ...laboratories.map(([id, limit, protectedHours, title]) => ({
+    ...labRows.map(({ id, limit, protectedHours, title }) => ({
       type: 'lab', id, title, limit, protectedHours, term
     }))
   ]);
 }
 
 function groupedOfferings(programs, catalog) {
+  const evolution = catalog.evolution;
   const groups = new Map();
   for (const program of programs) {
     for (const { course: id, term } of program.offerings) {
@@ -39,12 +49,16 @@ function groupedOfferings(programs, catalog) {
     entries.sort((left, right) => left.program.localeCompare(right.program, 'en'));
     const entrants = entries.reduce((total, member) => total + member.entrants, 0);
     const sections = Math.ceil(entrants / course.seats);
+    // 改组后按物理归属汇总：早期已发布方案的旧池占用落到现行物理池上
+    const rawLab = course.lab;
+    const lab = rawLab && evolution ? evolution.physicalLab(rawLab, course.id) : rawLab;
     return {
       course: course.id,
       title: course.title,
       term,
       department: course.department,
-      lab: course.lab,
+      lab,
+      rawLab,
       entrants,
       sections,
       seats: sections * course.seats,
@@ -53,7 +67,7 @@ function groupedOfferings(programs, catalog) {
       entries
     };
   }).sort((left, right) => left.term - right.term || left.course.localeCompare(right.course, 'en')
-     || left.entries[0].program.localeCompare(right.entries[0].program, 'en'));
+     || left.entries[0].program.localeCompare(right.program, 'en'));
 }
 
 function budgetKey(type, id, term) {
@@ -70,7 +84,8 @@ function recordUsage(rows, group, type, id, hours) {
 }
 
 export function resourceAudit(programs, catalog) {
-  const rooms = new Map(capacityCalendar().map(entry => [
+  const evolution = catalog.evolution;
+  const rooms = new Map(capacityCalendar(evolution).map(entry => [
     budgetKey(entry.type, entry.id, entry.term), { ...entry, hours: 0, uses: [] }
   ]));
   const offerings = groupedOfferings(programs, catalog);
@@ -98,7 +113,7 @@ export function capacityChanges(before, after) {
   const previous = new Map(before.budgets.map(row => [demandKey(row), row]));
   return after.budgets.flatMap(row => {
     const prior = previous.get(demandKey(row));
-    if (row.hours === prior.hours) return [];
+    if (!prior || row.hours === prior.hours) return [];
     return [{
       pool: row.title, type: row.type, term: row.term, id: row.id,
       before: prior.hours, after: row.hours, available: row.available,

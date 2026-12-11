@@ -38,6 +38,12 @@ label > input, label > select { display: block; width: 100%; }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; }
 section.details { padding-top: 8px; }
 output { display: block; font-size: .88rem; min-height: 1.4em; }
+.lineage, .reorg-pool { border: 1px solid #e3dac8; border-radius: 8px; padding: 8px 10px; margin-block: 8px; min-width: 0; }
+.lineage summary, .reorg-pool h4 { font-weight: 600; overflow-wrap: anywhere; }
+.lineage .records, .reorg-pool .records { margin: 6px 0 0; }
+html, body { overflow-x: hidden; max-width: 100%; }
+.pane, .pane * { min-width: 0; }
+h3, h4, p, summary { overflow-wrap: anywhere; }
 @media (max-width: 720px) {
   .board { grid-template-columns: minmax(0,1fr); gap: 12px; padding-block: 12px; }
   .banner { padding-block: 14px; }

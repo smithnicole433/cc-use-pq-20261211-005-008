@@ -19,21 +19,92 @@ export function normalizeProgram(input, catalog) {
   return { title: label(input.title, '方案名称'), entrants: number(input.entrants, '招生人数', 1, 240), offerings };
 }
 
-function requirementIssues(course, term, placement) {
+// 解析一条先修要求在当前方案中的满足情况：直接安排，或由该课程拆分出的全部必需子课程共同承接
+function resolveRequirement(prerequisite, term, placement, evolution) {
+  if (placement.has(prerequisite)) {
+    const placed = placement.get(prerequisite);
+    return { satisfied: placed < term, term: placed, via: null, order: placed < term };
+  }
+  const lineage = evolution?.lineageOf(prerequisite);
+  if (lineage) {
+    const subTerms = lineage.to.map(sub => placement.has(sub) ? placement.get(sub) : undefined);
+    const missing = lineage.to.filter((sub, index) => subTerms[index] === undefined);
+    if (missing.length) {
+      return { satisfied: false, via: lineage.to, missing, order: false };
+    }
+    const lastSub = Math.max(...subTerms);
+    return { satisfied: lastSub < term, via: lineage.to, missing: [], order: lastSub < term };
+  }
+  return { satisfied: false, via: null, missing: [prerequisite], order: false };
+}
+
+function requirementIssues(course, term, placement, evolution) {
   const issues = [];
   for (const prerequisite of course.requires) {
-    const before = placement.get(prerequisite);
-    if (before === undefined) issues.push({
-      code: 'PREREQUISITE_MISSING', course: course.id, prerequisite, term
-    });
-    else if (before >= term) issues.push({
-      code: 'PREREQUISITE_ORDER', course: course.id, prerequisite, term, prerequisiteTerm: before
-    });
+    const direct = placement.get(prerequisite);
+    if (direct !== undefined) {
+      if (direct >= term) issues.push({
+        code: 'PREREQUISITE_ORDER', course: course.id, prerequisite, term, prerequisiteTerm: direct
+      });
+      continue;
+    }
+    const resolved = resolveRequirement(prerequisite, term, placement, evolution);
+    if (resolved.via === null) {
+      issues.push({ code: 'PREREQUISITE_MISSING', course: course.id, prerequisite, term });
+    } else if (resolved.missing.length) {
+      // 用拆分子课程承接旧课先修，但漏排了任一必需子课程
+      issues.push({
+        code: 'SPLIT_PREREQUISITE_MISSING', course: course.id, prerequisite, term,
+        lineage: resolved.via, missing: resolved.missing
+      });
+    } else if (!resolved.order) {
+      // 全部必需子课程已排，但至少一门学期不早于下游课
+      issues.push({
+        code: 'SPLIT_PREREQUISITE_ORDER', course: course.id, prerequisite, term,
+        lineage: resolved.via, subTerms: resolved.via.map(sub => placement.get(sub))
+      });
+    }
+  }
+  return issues;
+}
+
+// 严禁同一方案混选旧课与其拆分子课程，避免基础或实践学分重复计入
+function mixedLineageIssues(placement, evolution) {
+  if (!evolution) return [];
+  const issues = [];
+  for (const lineage of evolution.splitCourses.values()) {
+    const hasSource = placement.has(lineage.from);
+    const subs = lineage.to.filter(sub => placement.has(sub));
+    if (hasSource && subs.length) {
+      issues.push({
+        code: 'SPLIT_MIXED_CREDIT', course: lineage.from, term: placement.get(lineage.from),
+        lineage: lineage.to, selected: subs,
+        subTerms: subs.map(sub => placement.get(sub))
+      });
+    }
+  }
+  return issues;
+}
+
+// 只选择拆分谱系中的部分子课程时，标明拆分覆盖不完整（不能完整承接原课）
+function incompleteSplitIssues(placement, evolution) {
+  if (!evolution) return [];
+  const issues = [];
+  for (const lineage of evolution.splitCourses.values()) {
+    if (placement.has(lineage.from)) continue;
+    const selected = lineage.to.filter(sub => placement.has(sub));
+    if (selected.length && selected.length < lineage.to.length) {
+      issues.push({
+        code: 'SPLIT_INCOMPLETE', course: lineage.from,
+        lineage: lineage.to, selected, missing: lineage.to.filter(sub => !placement.has(sub))
+      });
+    }
   }
   return issues;
 }
 
 export function degreeAudit(program, catalog) {
+  const evolution = catalog.evolution;
   const placement = new Map(program.offerings.map(row => [row.course, row.term]));
   const semester = terms.map(term => ({ term, credits: 0, courses: [] }));
   const evidence = [];
@@ -47,13 +118,16 @@ export function degreeAudit(program, catalog) {
     const row = { ...course, term };
     semester[term - 1].credits += course.credits;
     semester[term - 1].courses.push(row);
-    evidence.push(...requirementIssues(course, term, placement));
+    evidence.push(...requirementIssues(course, term, placement, evolution));
     if (course.kind === 'basis') {
       foundationCredits += course.credits;
       foundationDepartments.add(course.department);
     }
     if (course.kind === 'practice') practiceCredits += course.credits;
   }
+
+  evidence.push(...mixedLineageIssues(placement, evolution));
+  evidence.push(...incompleteSplitIssues(placement, evolution));
 
   if (foundationCredits < policy.foundation || foundationDepartments.size < 2) evidence.push({
     code: 'FOUNDATION_DEPTH', foundationCredits, required: policy.foundation,

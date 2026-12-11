@@ -27,3 +27,12 @@ npm run acceptance
 `/api/plans` 返回有界的列表。不同工位使用 `/api/plans/:id/{curriculum,allocation,review,editions,activity}`；历史版本和比较也可分别读取。提交使用 `POST /api/actions`，携带唯一请求号及候选版次。服务器在事务内校验容量、恢复重复请求及冻结快照。
 
 `/split/` 和 `/single/` 对同一功能选择不同的构建。浏览器验收使用独立移动 Chromium 上下文，记录从可选方案到逐步打开工位的资源、脚本正文、接口正文、布局偏移及首绘。两边执行同一组业务操作，并比较冻结的发布及版本差异。
+
+## 版本演进与资源改组
+
+系统通过 `POST /api/actions` 的 `course-split` 与 `pool-reorg` 操作登记两类演进映射，当前登记结果可从 `/api/evolution` 读取：
+
+- **课程一拆多**：指明原课程与拆分后全部必需子课程。新方案以子课程承接下游先修时，必须把全部必需子课程排在下游课之前的学期；漏排任一子课程报 `SPLIT_PREREQUISITE_MISSING`，学期不早于下游课报 `SPLIT_PREREQUISITE_ORDER`。同一方案混选旧课与子课程报 `SPLIT_MIXED_CREDIT`，只选部分子课程报 `SPLIT_INCOMPLETE`。
+- **资源池改组**：`rename` 为可同口径直接换算的更名；`split` 为场地拆分，须为原池每门占用课程给出物理归属。资源核算按物理归属汇总，早期已发布方案的旧池占用与新方案占用落在同一现行物理池上，旧池标识仍可经 `/api/portfolio/pool` 查询并返回改组说明。
+
+历史不可变：已发布快照保留发版时的旧课程号、原资源池标识、原始审阅结论与当时的演进版本号，后续登记不会改写。演进或改组映射调整会改变论证指纹，待审候选的旧签署自动失效，须重新审阅。跨版本比较在 `evolutions` 中输出一拆多谱系（学期对应、学分成差、覆盖完整性），在 `resources` 中输出同口径可比差异（含 `renameOf` 更名来源），在 `resourceReorgs` 中列出不可直接合并的场地拆分池及可比范围。

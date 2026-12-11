@@ -47,9 +47,21 @@ export function registration(catalog, submit) {
 function issueText(issue, names) {
   const course = names.get(issue.course);
   const prior = names.get(issue.prerequisite);
+  const lineage = (issue.lineage ?? []).map(id => names.get(id) ?? id).join('、');
   switch (issue.code) {
     case 'PREREQUISITE_MISSING': return course + ' 缺少先修 ' + prior;
     case 'PREREQUISITE_ORDER': return course + ' 需在 ' + prior + ' 之后开设';
+    case 'SPLIT_PREREQUISITE_MISSING':
+      return course + ' 以拆分谱系承接先修 ' + prior + '，但漏排必需子课程：'
+        + (issue.missing.map(id => names.get(id) ?? id).join('、'));
+    case 'SPLIT_PREREQUISITE_ORDER':
+      return course + ' 的先修 ' + prior + ' 已由「' + lineage + '」承接，但子课程未全部排在其之前学期';
+    case 'SPLIT_MIXED_CREDIT':
+      return '不得混选旧课 ' + (names.get(issue.course) ?? issue.course) + ' 与其拆分子课程「'
+        + lineage + '」重复计入学分';
+    case 'SPLIT_INCOMPLETE':
+      return '拆分谱系 ' + (names.get(issue.course) ?? issue.course) + ' 覆盖不完整，缺少子课程：'
+        + (issue.missing.map(id => names.get(id) ?? id).join('、'));
     case 'FOUNDATION_DEPTH': return '基础覆盖需至少 10 学分且涉及两个教学部门';
     case 'PRACTICE_DEPTH': return '实践覆盖不足 5 学分';
     case 'TERM_CREDITS': return '学期 ' + issue.term + ' 有 ' + issue.credits + ' 学分，限额 ' + issue.max;

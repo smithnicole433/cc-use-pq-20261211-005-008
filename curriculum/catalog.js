@@ -59,8 +59,16 @@ export function buildCatalog(courses = syllabus()) {
   }
 
   for (const id of items.keys()) visit(id);
-  return {
+  const catalog = {
     byId(id) { return lookup(items.get(id), '课程 ' + id); },
-    inDependencyOrder() { return [...ordered]; }
+    inDependencyOrder() { return [...ordered]; },
+    has(id) { return items.has(id); },
+    evolution: null
   };
+  catalog.withEvolution = function withEvolution(evolution) {
+    const extended = buildCatalog([...courses, ...evolution.courseDefs]);
+    extended.evolution = evolution;
+    return extended;
+  };
+  return catalog;
 }

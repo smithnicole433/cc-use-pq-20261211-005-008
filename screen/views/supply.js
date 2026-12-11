@@ -21,6 +21,31 @@ export async function render(context) {
     try {
       const data = await context.get('/api/portfolio/pool?' + query);
       if (turn !== version || chosen !== selection || !context.active()) return;
+      if (data.alias) {
+        details.replaceChildren(el('h3', data.budget.title),
+          el('p', '同口径更名：' + data.alias.from + ' → ' + data.alias.to
+            + ' · 生效 ' + data.alias.effective + ' · ' + data.alias.note, 'muted'),
+          data.offerings.length ? listing(data.offerings.map(group => group.title + ' · ' + group.sections
+            + ' 个班 · ' + group.hours + 'h · ' + group.entries.map(item => item.program + ' ' + item.entrants + ' 人').join('、')))
+            : el('p', '此资源暂无已生效的开课占用', 'muted'));
+        return;
+      }
+      if (data.reorganization) {
+        const reorg = data.reorganization;
+        const blocks = data.offerings.map(section => {
+          const box = el('div', undefined, 'reorg-pool');
+          box.append(el('h4', section.pool),
+            section.items.length ? listing(section.items.map(group => group.title + ' · ' + group.sections
+              + ' 个班 · ' + group.hours + 'h · '
+              + group.entries.map(item => item.program + ' ' + item.entrants + ' 人').join('、')))
+              : el('p', '该物理池本学期无占用', 'muted'));
+          return box;
+        });
+        details.replaceChildren(el('h3', reorg.from + ' 场地拆分'),
+          el('p', reorg.note + ' · 生效 ' + reorg.effective, 'muted'),
+          el('p', reorg.comparable, 'muted'), ...blocks);
+        return;
+      }
       details.replaceChildren(el('h3', data.budget.title),
         data.offerings.length ? listing(data.offerings.map(group => group.title + ' · ' + group.sections
           + ' 个班 · ' + group.hours + 'h · ' + group.entries.map(item => item.program + ' ' + item.entrants + ' 人').join('、')))
@@ -42,6 +67,12 @@ export async function render(context) {
       const query = new URLSearchParams({ term: term.value, type: type.value });
       const data = await context.get('/api/portfolio?' + query);
       if (turn !== version || !context.active()) return;
+      if (data.reorgs?.length) {
+        programs.append(el('h3', '资源池改组映射'),
+          listing(data.reorgs.map(item => item.from + ' → ' + item.to.join('、')
+            + '（' + (item.kind === 'rename' ? '更名可同口径换算' : '场地拆分不可直接相加')
+            + ' · 生效 ' + item.effective + '）')));
+      }
       for (const row of data.budgets) {
         const item = el('li');
         item.append(button(row.title, () => pool(row)),

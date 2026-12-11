@@ -79,6 +79,9 @@ async function api(store, req, res, url) {
       id: course.id, title: course.title
     })));
   }
+  if (url.pathname === '/api/evolution') {
+    return sendJSON(res, 200, store.evolutionState());
+  }
   if (url.pathname === '/api/plans') {
     return sendJSON(res, 200, store.candidates({
       after: url.searchParams.get('after') ?? '',

@@ -1,11 +1,13 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
-import { buildCatalog } from '../curriculum/catalog.js';
-import { fields, identifier, label, lookup, number, select, conflict } from '../curriculum/input.js';
+import { buildCatalog, syllabus } from '../curriculum/catalog.js';
+import { fields, identifier, label, lookup, number, select, conflict, assertFact } from '../curriculum/input.js';
 import { degreeAudit, normalizeProgram } from '../curriculum/program.js';
 import { auditCandidate, relevantSignatures } from './audit.js';
 import { compareEditions } from './compare.js';
 import { portfolioPool, portfolioTerm } from '../allocation/portfolio.js';
+import { baseLabPools } from '../allocation/budget.js';
+import { buildEvolution, evolutionSummary, validateCourseSplit, validatePoolReorg } from '../curriculum/evolution.js';
 
 const schema = `
   PRAGMA foreign_keys=ON;
@@ -23,9 +25,14 @@ const schema = `
     stamp TEXT NOT NULL, action TEXT NOT NULL, result TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS plan_actions ON actions(id, stamp);
+  CREATE TABLE IF NOT EXISTS evolution (
+    revision INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, payload TEXT NOT NULL,
+    request TEXT NOT NULL UNIQUE, digest TEXT NOT NULL, stamp TEXT NOT NULL, result TEXT NOT NULL DEFAULT '{}'
+  );
 `;
 
 const actionNames = ['create', 'revise', 'sign', 'publish'];
+const evolutionActionNames = ['course-split', 'pool-reorg'];
 
 function sortKeys(value) {
   if (Array.isArray(value)) return value.map(sortKeys);
@@ -48,8 +55,40 @@ export class Store {
   constructor(path, clock = () => new Date()) {
     this.db = new DatabaseSync(path);
     this.db.exec(schema);
+    this.migrateEvolution();
     this.clock = clock;
-    this.catalog = buildCatalog();
+    this.baseCatalog = buildCatalog();
+    this.rebuildCatalog();
+  }
+
+  migrateEvolution() {
+    const columns = new Set(this.db.prepare('PRAGMA table_info(evolution)').all().map(row => row.name));
+    if (columns.size && !columns.has('digest')) {
+      this.db.exec("ALTER TABLE evolution ADD COLUMN digest TEXT NOT NULL DEFAULT ''");
+    }
+    if (columns.size && !columns.has('result')) {
+      this.db.exec("ALTER TABLE evolution ADD COLUMN result TEXT NOT NULL DEFAULT '{}'");
+    }
+  }
+
+  rebuildCatalog() {
+    const records = this.db.prepare('SELECT revision,kind,payload FROM evolution ORDER BY revision').all()
+      .map(row => ({ revision: row.revision, kind: row.kind, payload: JSON.parse(row.payload) }));
+    const labIds = new Set(baseLabPools().map(pool => pool.id));
+    const coursesByLab = new Map();
+    for (const course of syllabus()) {
+      if (course.lab) {
+        if (!coursesByLab.has(course.lab)) coursesByLab.set(course.lab, []);
+        coursesByLab.get(course.lab).push(course.id);
+      }
+    }
+    this.evolutionRecords = records;
+    this.evolution = records.length
+      ? buildEvolution(records, syllabus(), labIds, coursesByLab)
+      : null;
+    this.catalog = this.evolution
+      ? this.baseCatalog.withEvolution(this.evolution)
+      : this.baseCatalog;
   }
 
   close() {
@@ -77,8 +116,7 @@ export class Store {
   }
 
   publishedPool(term, type, rawId) {
-    const id = select(rawId, ['math', 'systems', 'design', 'basic', 'advanced', 'compute'], '资源编号');
-    return lookup(portfolioPool(this.portfolio(), this.catalog, term, type, id), '该资源池');
+    return lookup(portfolioPool(this.portfolio(), this.catalog, term, type, rawId), '该资源池');
   }
 
   save(plan) {
@@ -117,6 +155,7 @@ export class Store {
     return {
       version: plan.version, plan: { title: plan.title, entrants: plan.entrants, offerings: plan.offerings },
       catalog: this.catalog.inDependencyOrder().map(course => ({ id: course.id, title: course.title })),
+      evolution: this.evolution ? evolutionSummary(this.evolution) : null,
       ...degree
     };
   }
@@ -161,7 +200,7 @@ export class Store {
   }
 
   difference(id, before, after) {
-    return compareEditions(this.edition(id, before), this.edition(id, after));
+    return compareEditions(this.edition(id, before), this.edition(id, after), this.evolution);
   }
 
   execute(input) {
@@ -169,10 +208,21 @@ export class Store {
     const id = identifier(input.id, '方案编号');
     const request = identifier(input.request, '请求编号');
     number(input.version, '候选版次', 0, Number.MAX_SAFE_INTEGER);
-    select(input.action, actionNames, '操作类型');
+    select(input.action, [...actionNames, ...evolutionActionNames], '操作类型');
     const fingerprint = commandDigest(input);
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      if (evolutionActionNames.includes(input.action)) {
+        const priorEvolution = this.db.prepare('SELECT digest,result FROM evolution WHERE request=?').get(request);
+        if (priorEvolution) {
+          conflict(priorEvolution.digest === fingerprint, 'REQUEST_USED', '请求编号已用于其他操作');
+          this.db.exec('COMMIT');
+          return { ...JSON.parse(priorEvolution.result), replayed: true };
+        }
+        const result = this.registerEvolution(input, request, fingerprint);
+        this.db.exec('COMMIT');
+        return result;
+      }
       const previous = this.db.prepare('SELECT digest,result FROM actions WHERE request=?').get(request);
       if (previous) {
         conflict(previous.digest === fingerprint, 'REQUEST_USED', '请求编号已用于其他操作');
@@ -206,6 +256,53 @@ export class Store {
     }
   }
 
+  // 演进或改组映射调整后，重建目录并令全部待审候选的旧签署因指纹变化而失效重核
+  registerEvolution(input, request, fingerprint) {
+    assertFact(input.data && typeof input.data === 'object' && !Array.isArray(input.data),
+      'FIELDS', '演进登记格式有误');
+    number(input.data.effective, '生效年份', 2000, 2100);
+    label(input.data.note, '演进说明', 200);
+    assertFact(input.version === 0, 'EVOLUTION_VERSION', '演进登记版次须为 0');
+    const baseIds = new Set(syllabus().map(course => course.id));
+    const labIds = new Set(baseLabPools().map(pool => pool.id));
+    const coursesByLab = new Map();
+    for (const course of syllabus()) {
+      if (course.lab) {
+        if (!coursesByLab.has(course.lab)) coursesByLab.set(course.lab, []);
+        coursesByLab.get(course.lab).push(course.id);
+      }
+    }
+    const allCourseIds = new Set([...baseIds, ...(this.evolution?.courseDefs.map(def => def.id) ?? [])]);
+    const stamp = this.clock().toISOString();
+    let record;
+    if (input.action === 'course-split') {
+      const entry = validateCourseSplit(input.data, this.evolution ?? {
+        splitCourses: new Map(), splitBySub: new Map()
+      }, baseIds, allCourseIds);
+      record = { kind: 'course-split', payload: entry };
+    } else {
+      const entry = validatePoolReorg(input.data, this.evolution ?? {
+        reorgs: new Map(), poolDefs: new Map()
+      }, labIds, coursesByLab);
+      record = { kind: 'pool-reorg', payload: entry };
+    }
+    const info = this.db.prepare(
+      'INSERT INTO evolution(kind,payload,request,digest,stamp) VALUES(?,?,?,?,?)')
+      .run(record.kind, JSON.stringify(record.payload), request, fingerprint, stamp);
+    this.rebuildCatalog();
+    const result = {
+      plan: null, published: null, stamp, replayed: false,
+      evolution: { revision: Number(info.lastInsertRowid), action: input.action }
+    };
+    this.db.prepare('UPDATE evolution SET result=? WHERE request=?')
+      .run(JSON.stringify(result), request);
+    return result;
+  }
+
+  evolutionState() {
+    return this.evolution ? evolutionSummary(this.evolution) : { revision: 0, splits: [], reorgs: [] };
+  }
+
   apply(plan, input, stamp) {
     if (input.action === 'create' || input.action === 'revise') {
       return { current: { ...normalizeProgram(input.data, this.catalog), id: input.id,
@@ -229,7 +326,8 @@ export class Store {
     conflict(relevantSignatures(plan.signatures, audit.fingerprint).every(item => item.valid),
       'SIGNATURE_REQUIRED', '需要当前候选与有效供给下的两项签署');
     const current = { ...plan, version: plan.version + 1, edition: plan.edition + 1, signatures: {} };
-    const published = { plan: { ...current, signatures: plan.signatures }, audit, note, stamp };
+    const published = { plan: { ...current, signatures: plan.signatures }, audit, note, stamp,
+      evolutionRevision: this.evolution?.revision ?? 0 };
     return { current, published };
   }
 

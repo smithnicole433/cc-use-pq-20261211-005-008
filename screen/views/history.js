@@ -19,12 +19,55 @@ function renderCompare(delta) {
   panel.append(el('h3', '比较版本 ' + delta.from + ' → ' + delta.to),
     listing([
       '招生 ' + delta.entrants.before + ' → ' + delta.entrants.after + ' 人',
-      '基础学分 ' + delta.foundation.before + ' → ' + delta.foundation.after,
-      ...delta.offerings.map(row => row.course + ' · ' + (row.before ?? '未安排') + ' → ' + (row.after ?? '未安排'))
+      '基础学分 ' + delta.foundation.before + ' → ' + delta.foundation.after
     ]));
+
+  if (delta.evolutions?.length) {
+    panel.append(el('h3', '一拆多课程演进'));
+    for (const line of delta.evolutions) {
+      const block = el('details', undefined, 'lineage');
+      const subLines = line.after.map(sub =>
+        (sub.before ?? '未安排') + ' → ' + (sub.after ?? '未安排') + ' 学期 · ' + sub.course);
+      block.append(el('summary', line.course + ' 拆分为 ' + line.lineage.join('、')
+        + (line.coverage.complete ? ' · 覆盖完整' : ' · 覆盖不完整')),
+        listing([
+          '旧课学期 ' + (line.before.term ?? '未安排') + ' · 旧课学分 ' + line.before.credits,
+          '学分成差 ' + (line.creditDelta >= 0 ? '+' : '') + line.creditDelta,
+          '生效年份 ' + line.effective,
+          ...subLines,
+          '覆盖子课 ' + (line.coverage.selected.join('、') || '无')
+            + (line.coverage.missing.length ? ' · 缺少 ' + line.coverage.missing.join('、') : '')
+        ]));
+      panel.append(block);
+    }
+  }
+
+  if (delta.offerings.length) {
+    panel.append(el('h3', '普通课程增删'),
+      listing(delta.offerings.map(row =>
+        row.course + ' · ' + (row.before ?? '未安排') + ' → ' + (row.after ?? '未安排'))));
+  }
+
   if (delta.resources.length) {
-    panel.append(el('h3', '资源使用差异'), listing(delta.resources.map(row =>
-      row.pool + ' · 第 ' + row.term + ' 学期 · ' + row.before + 'h → ' + row.after + 'h')));
+    panel.append(el('h3', '资源使用差异（同口径可比）'), listing(delta.resources.map(row =>
+      (row.renameOf ? row.renameOf + ' 更名→' : '') + row.pool + ' · 第 ' + row.term
+      + ' 学期 · ' + row.before + 'h → ' + row.after + 'h')));
+  }
+  if (delta.resourceReorgs?.length) {
+    panel.append(el('h3', '场地拆分改组（不可直接合并）'));
+    for (const reorg of delta.resourceReorgs) {
+      const block = el('details', undefined, 'lineage');
+      block.append(el('summary', reorg.pool + ' 拆分为 ' + reorg.to.join('、')),
+        listing([
+          '生效年份 ' + reorg.effective + ' · ' + reorg.note,
+          reorg.notMergeable,
+          ...reorg.to.map((target, index) => target + ' · ' + reorg.before[index].hours
+            + 'h → ' + reorg.after[index].hours + 'h'),
+          '归属规则 ' + Object.entries(reorg.attribution ?? {})
+            .map(([course, target]) => course + '→' + target).join('、')
+        ]));
+      panel.append(block);
+    }
   }
   return panel;
 }
